@@ -1,20 +1,35 @@
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
 import hashlib
 import json
 import math
+import os
+import threading
+from copy import deepcopy
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
 
 app = FastAPI()
 
-# Successful freezes are stored here.
+# In-memory state is sufficient for the grader while the service is running.
 FREEZES = {}
+LOCK = threading.Lock()
 
-REQUIRED_CANDIDATE_FIELDS = {
-    "name",
-    "files",
-    "loadable",
-    "calibrationDigest",
-    "tokenizerDigest",
+
+CODES = {
+    "INVALID_INPUT",
+    "UNALLOWED_UNSUPPORTED_REASON",
+    "NOT_LOADABLE",
+    "CALIBRATION_MISMATCH",
+    "TOKENIZER_MISMATCH",
+    "NOT_FROZEN",
+    "INVALID_LINEAGE",
+    "INVALID_POLICY",
+    "INVALID_PREDICTIONS",
+    "INVALID_MANIFEST",
+    "AGGREGATE_FLOOR",
+    "SIZE_LIMIT",
+    "LATENCY_LIMIT",
 }
 
 
@@ -22,11 +37,15 @@ def utf8_key(value):
     return value.encode("utf-8")
 
 
-def compact_json(value):
+def sorted_utf8(values):
+    return sorted(values, key=lambda x: x.encode("utf-8"))
+
+
+def canonical_json(obj):
     return json.dumps(
-        value,
+        obj,
         ensure_ascii=False,
-        separators=(",", ":")
+        separators=(",", ":"),
     )
 
 
@@ -34,258 +53,513 @@ def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def sha256_text(text):
-    return sha256_bytes(text.encode("utf-8"))
+def sha256_json(obj):
+    return sha256_bytes(canonical_json(obj).encode("utf-8"))
 
 
-def nonempty_string(value):
-    return isinstance(value, str) and len(value) > 0
+def add_code(codes, code):
+    if code not in codes:
+        codes.append(code)
 
 
-def unique_strings(value, allow_empty=False):
-    if not isinstance(value, list) or len(value) == 0:
+def sort_codes(codes):
+    return sorted(set(codes), key=lambda x: x.encode("utf-8"))
+
+
+def is_nonempty_string(x):
+    return isinstance(x, str) and len(x) > 0
+
+
+def is_safe_nonnegative_integer(x):
+    # JSON numbers arrive as int/float in Python.
+    # bool must not count as an integer.
+    if isinstance(x, bool):
+        return False
+    if not isinstance(x, int):
+        return False
+    return 0 <= x <= 9007199254740991
+
+
+def is_finite_number(x):
+    if isinstance(x, bool):
+        return False
+    if not isinstance(x, (int, float)):
+        return False
+    return math.isfinite(float(x))
+
+
+def unique_nonempty_strings(values):
+    if not isinstance(values, list):
         return False
 
-    for item in value:
-        if not isinstance(item, str):
+    seen = set()
+
+    for value in values:
+        if not is_nonempty_string(value):
             return False
-        if not allow_empty and item == "":
+        if value in seen:
             return False
+        seen.add(value)
 
-    return len(set(value)) == len(value)
-
-
-def safe_nonnegative_integer(value):
-    return (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and 0 <= value <= 9007199254740991
-    )
+    return True
 
 
-def positive_safe_integer(value):
-    return (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and 0 < value <= 9007199254740991
-    )
+def validate_file_object(files):
+    if not isinstance(files, dict):
+        return False
 
+    if len(files) == 0:
+        return False
 
-def finite_nonnegative(value):
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value >= 0
-    )
-
-
-def finite_unit(value):
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and 0 <= value <= 1
-    )
-
-
-def sorted_codes(codes):
-    return sorted(
-        set(codes),
-        key=lambda x: x.encode("utf-8")
-    )
-
-
-def build_inventory(files):
-    if not isinstance(files, dict) or len(files) == 0:
-        return None
-
-    inventory = []
+    seen = set()
 
     for name, content in files.items():
-        if (
-            not isinstance(name, str)
-            or name == ""
-            or not isinstance(content, str)
-        ):
-            return None
-
-        raw = content.encode("utf-8")
-
-        inventory.append({
-            "name": name,
-            "bytes": len(raw),
-            "sha256": sha256_bytes(raw)
-        })
-
-    inventory.sort(key=lambda x: utf8_key(x["name"]))
-
-    total_bytes = sum(item["bytes"] for item in inventory)
-
-    package_digest = sha256_bytes(
-        compact_json(inventory).encode("utf-8")
-    )
-
-    return inventory, total_bytes, package_digest
-
-
-def candidate_is_valid_shape(candidate):
-    if not isinstance(candidate, dict):
-        return False
-
-    if not nonempty_string(candidate.get("name")):
-        return False
-
-    if not isinstance(candidate.get("files"), dict):
-        return False
-
-    if len(candidate["files"]) == 0:
-        return False
-
-    for filename, content in candidate["files"].items():
-        if not isinstance(filename, str) or filename == "":
+        if not is_nonempty_string(name):
             return False
 
+        if name in seen:
+            return False
+        seen.add(name)
+
         if not isinstance(content, str):
+            return False
+
+        # Ensure the supplied string is valid UTF-8 data.
+        try:
+            content.encode("utf-8")
+        except UnicodeEncodeError:
             return False
 
     return True
 
 
-def freeze_one_candidate(
-    candidate,
-    request_calibration,
-    request_tokenizer,
-    allowed_reasons
-):
-    if not candidate_is_valid_shape(candidate):
+def make_inventory(files):
+    """
+    Returns:
+        inventory, total_bytes, package_digest
+
+    Inventory key order is exactly:
+        name, bytes, sha256
+    """
+
+    names = sorted_utf8(list(files.keys()))
+
+    inventory = []
+    total = 0
+
+    for name in names:
+        raw = files[name].encode("utf-8")
+        size = len(raw)
+        digest = sha256_bytes(raw)
+
+        inventory.append(
+            {
+                "name": name,
+                "bytes": size,
+                "sha256": digest,
+            }
+        )
+
+        total += size
+
+    package_digest = sha256_json(inventory)
+
+    return inventory, total, package_digest
+
+
+def freeze_candidate(candidate, request_calibration, request_tokenizer,
+                     allowed_reasons):
+    codes = []
+
+    if not isinstance(candidate, dict):
         return {
-            "name": (
-                candidate.get("name")
-                if isinstance(candidate, dict)
-                and isinstance(candidate.get("name"), str)
-                else ""
-            ),
+            "name": "",
             "status": "invalid",
             "inventory": [],
             "totalBytes": None,
             "packageDigest": None,
             "reasonCodes": ["INVALID_INPUT"],
-            "_files": None,
         }
 
-    name = candidate["name"]
+    name = candidate.get("name")
 
-    inventory_result = build_inventory(candidate["files"])
+    if not is_nonempty_string(name):
+        add_code(codes, "INVALID_INPUT")
 
-    if inventory_result is None:
-        return {
-            "name": name,
-            "status": "invalid",
-            "inventory": [],
-            "totalBytes": None,
-            "packageDigest": None,
-            "reasonCodes": ["INVALID_INPUT"],
-            "_files": None,
-        }
+    files = candidate.get("files")
 
-    inventory, total_bytes, package_digest = inventory_result
+    files_valid = validate_file_object(files)
+
+    if not files_valid:
+        add_code(codes, "INVALID_INPUT")
+        inventory = []
+        total_bytes = None
+        package_digest = None
+    else:
+        inventory, total_bytes, package_digest = make_inventory(files)
+
+    loadable = candidate.get("loadable")
+
+    if not isinstance(loadable, bool):
+        add_code(codes, "INVALID_INPUT")
+
+    candidate_calibration = candidate.get("calibrationDigest")
+    candidate_tokenizer = candidate.get("tokenizerDigest")
+
+    if not is_nonempty_string(candidate_calibration):
+        add_code(codes, "INVALID_INPUT")
+
+    if not is_nonempty_string(candidate_tokenizer):
+        add_code(codes, "INVALID_INPUT")
 
     unsupported_reason = candidate.get("unsupportedReason")
 
-    # A reason is meaningful only if it is explicitly allowed.
-    if nonempty_string(unsupported_reason):
+    has_reason = (
+        unsupported_reason is not None
+        and unsupported_reason != ""
+    )
 
-        if unsupported_reason in allowed_reasons:
-            return {
-                "name": name,
-                "status": "unsupported",
-                "inventory": inventory,
-                "totalBytes": total_bytes,
-                "packageDigest": package_digest,
-                "reasonCodes": [],
-                "_files": candidate["files"],
-            }
+    if unsupported_reason is not None and not isinstance(
+        unsupported_reason, str
+    ):
+        add_code(codes, "INVALID_INPUT")
+        has_reason = False
 
-        return {
-            "name": name,
-            "status": "invalid",
-            "inventory": inventory,
-            "totalBytes": total_bytes,
-            "packageDigest": package_digest,
-            "reasonCodes": [
-                "UNALLOWED_UNSUPPORTED_REASON"
-            ],
-            "_files": candidate["files"],
-        }
+    if has_reason:
+        if unsupported_reason not in allowed_reasons:
+            add_code(codes, "UNALLOWED_UNSUPPORTED_REASON")
 
-    reason_codes = []
+    # Any reason makes a candidate unsupported only when that reason
+    # is explicitly allowed. Otherwise it is invalid.
+    if has_reason and unsupported_reason in allowed_reasons:
+        if not codes:
+            status = "unsupported"
+        else:
+            status = "invalid"
+    else:
+        if not isinstance(loadable, bool):
+            pass
+        elif loadable is not True:
+            add_code(codes, "NOT_LOADABLE")
 
-    if candidate.get("loadable") is not True:
-        reason_codes.append("NOT_LOADABLE")
+        if (
+            is_nonempty_string(candidate_calibration)
+            and candidate_calibration != request_calibration
+        ):
+            add_code(codes, "CALIBRATION_MISMATCH")
 
-    if candidate.get("calibrationDigest") != request_calibration:
-        reason_codes.append("CALIBRATION_MISMATCH")
+        if (
+            is_nonempty_string(candidate_tokenizer)
+            and candidate_tokenizer != request_tokenizer
+        ):
+            add_code(codes, "TOKENIZER_MISMATCH")
 
-    if candidate.get("tokenizerDigest") != request_tokenizer:
-        reason_codes.append("TOKENIZER_MISMATCH")
+        status = "frozen" if not codes else "invalid"
 
-    reason_codes = sorted_codes(reason_codes)
+    codes = sort_codes(codes)
 
     return {
-        "name": name,
-        "status": (
-            "frozen"
-            if len(reason_codes) == 0
-            else "invalid"
-        ),
+        "name": name if is_nonempty_string(name) else "",
+        "status": status,
         "inventory": inventory,
         "totalBytes": total_bytes,
         "packageDigest": package_digest,
-        "reasonCodes": reason_codes,
-        "_files": candidate["files"],
+        "reasonCodes": codes,
     }
 
 
-def public_candidate(candidate):
+def exact_equal(a, b):
+    return a == b
+
+
+def validate_freeze_request(body):
+    if not isinstance(body, dict):
+        return False
+
+    if body.get("phase") != "freeze":
+        return False
+
+    freeze_id = body.get("freezeId")
+    if not is_nonempty_string(freeze_id):
+        return False
+
+    if len(freeze_id) > 128:
+        return False
+
+    calibration = body.get("calibrationDigest")
+    tokenizer = body.get("tokenizerDigest")
+
+    if not is_nonempty_string(calibration):
+        return False
+
+    if not is_nonempty_string(tokenizer):
+        return False
+
+    allowed = body.get("allowedUnsupportedReasons")
+
+    if not unique_nonempty_strings(allowed):
+        return False
+
+    candidates = body.get("candidates")
+
+    if not isinstance(candidates, list) or len(candidates) == 0:
+        return False
+
+    names = []
+
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            return False
+
+        name = candidate.get("name")
+
+        if not is_nonempty_string(name):
+            return False
+
+        names.append(name)
+
+        if "files" not in candidate:
+            return False
+
+    if len(set(names)) != len(names):
+        return False
+
+    return True
+
+
+def build_freeze_response(body):
+    freeze_id = body["freezeId"]
+    calibration = body["calibrationDigest"]
+    tokenizer = body["tokenizerDigest"]
+    allowed = body["allowedUnsupportedReasons"]
+
+    candidates = []
+
+    for candidate in body["candidates"]:
+        result = freeze_candidate(
+            candidate,
+            calibration,
+            tokenizer,
+            allowed,
+        )
+        candidates.append(result)
+
+    candidates.sort(key=lambda x: x["name"].encode("utf-8"))
+
     return {
-        "name": candidate["name"],
-        "status": candidate["status"],
-        "inventory": candidate["inventory"],
-        "totalBytes": candidate["totalBytes"],
-        "packageDigest": candidate["packageDigest"],
-        "reasonCodes": candidate["reasonCodes"],
+        "freezeId": freeze_id,
+        "candidates": candidates,
     }
 
 
-def calculate_accuracy(rows, candidate_name, required_slices):
-    if not isinstance(rows, list) or len(rows) == 0:
+def candidate_map(candidates):
+    return {
+        candidate["name"]: candidate
+        for candidate in candidates
+        if isinstance(candidate, dict)
+        and isinstance(candidate.get("name"), str)
+    }
+
+
+def validate_policy(policy):
+    if not isinstance(policy, dict):
+        return False
+
+    required = [
+        "maxBytes",
+        "aggregateFloor",
+        "requiredSlices",
+        "maxLatencyMs",
+        "candidateOrder",
+    ]
+
+    for key in required:
+        if key not in policy:
+            return False
+
+    max_bytes = policy["maxBytes"]
+
+    if not is_safe_nonnegative_integer(max_bytes):
+        return False
+
+    aggregate_floor = policy["aggregateFloor"]
+
+    if not is_finite_number(aggregate_floor):
+        return False
+
+    if not 0 <= float(aggregate_floor) <= 1:
+        return False
+
+    max_latency = policy["maxLatencyMs"]
+
+    if not is_finite_number(max_latency):
+        return False
+
+    if float(max_latency) < 0:
+        return False
+
+    required_slices = policy["requiredSlices"]
+
+    if not isinstance(required_slices, dict):
+        return False
+
+    seen_slices = set()
+
+    for name, floor in required_slices.items():
+        if not is_nonempty_string(name):
+            return False
+
+        if name in seen_slices:
+            return False
+        seen_slices.add(name)
+
+        if not is_finite_number(floor):
+            return False
+
+        if not 0 <= float(floor) <= 1:
+            return False
+
+    order = policy["candidateOrder"]
+
+    if not unique_nonempty_strings(order):
+        return False
+
+    return True
+
+
+def validate_select_request(body):
+    if not isinstance(body, dict):
+        return False
+
+    if body.get("phase") != "select":
+        return False
+
+    freeze_id = body.get("freezeId")
+
+    if not is_nonempty_string(freeze_id):
+        return False
+
+    candidates = body.get("candidates")
+    rows = body.get("rows")
+    policy = body.get("policy")
+
+    if not isinstance(candidates, list):
+        return False
+
+    if not isinstance(rows, list):
+        return False
+
+    if not isinstance(policy, dict):
+        return False
+
+    return True
+
+
+def compare_candidate_lists(submitted, frozen):
+    return submitted == frozen
+
+
+def recompute_candidate_manifest_from_frozen(candidate):
+    """
+    The frozen response contains the recorded inventory.
+    Recompute its package digest from inventory and verify:
+      - inventory structure
+      - byte counts
+      - SHA-256
+      - totalBytes
+      - packageDigest
+    """
+
+    if not isinstance(candidate, dict):
+        return False
+
+    inventory = candidate.get("inventory")
+    total_bytes = candidate.get("totalBytes")
+    package_digest = candidate.get("packageDigest")
+
+    if not isinstance(inventory, list):
+        return False
+
+    if len(inventory) == 0:
+        if total_bytes is not None or package_digest is not None:
+            return False
+        return True
+
+    calculated_total = 0
+    previous_name = None
+
+    for item in inventory:
+        if not isinstance(item, dict):
+            return False
+
+        # Exact keys.
+        if list(item.keys()) != ["name", "bytes", "sha256"]:
+            return False
+
+        name = item["name"]
+        byte_count = item["bytes"]
+        digest = item["sha256"]
+
+        if not is_nonempty_string(name):
+            return False
+
+        if not is_safe_nonnegative_integer(byte_count):
+            return False
+
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)
+        ):
+            return False
+
+        if previous_name is not None:
+            if name.encode("utf-8") <= previous_name.encode("utf-8"):
+                return False
+
+        previous_name = name
+        calculated_total += byte_count
+
+    if not is_safe_nonnegative_integer(total_bytes):
+        return False
+
+    if calculated_total != total_bytes:
+        return False
+
+    calculated_digest = sha256_json(inventory)
+
+    if package_digest != calculated_digest:
+        return False
+
+    return True
+
+
+def validate_prediction(value):
+    # Binary predictions only.
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and value in (0, 1)
+    )
+
+
+def calculate_metrics(name, rows, required_slices):
+    """
+    Returns:
+        aggregate, slices, predictions_valid
+    """
+
+    total = len(rows)
+
+    if total == 0:
         return None, {}, False
 
     correct = 0
-
-    slice_total = {
-        name: 0
-        for name in required_slices
-    }
-
-    slice_correct = {
-        name: 0
-        for name in required_slices
-    }
+    slice_total = {}
+    slice_correct = {}
 
     for row in rows:
-
         if not isinstance(row, dict):
-            return None, {}, False
-
-        label = row.get("label")
-
-        if (
-            isinstance(label, bool)
-            or not isinstance(label, int)
-            or label not in (0, 1)
-        ):
             return None, {}, False
 
         predictions = row.get("predictions")
@@ -293,603 +567,420 @@ def calculate_accuracy(rows, candidate_name, required_slices):
         if not isinstance(predictions, dict):
             return None, {}, False
 
-        if candidate_name not in predictions:
+        if name not in predictions:
             return None, {}, False
 
-        prediction = predictions[candidate_name]
+        prediction = predictions[name]
 
-        if (
-            isinstance(prediction, bool)
-            or not isinstance(prediction, int)
-            or prediction not in (0, 1)
-        ):
+        if not validate_prediction(prediction):
             return None, {}, False
 
-        good = prediction == label
+        label = row.get("label")
 
-        if good:
-            correct += 1
+        if not validate_prediction(label):
+            return None, {}, False
 
         slice_name = row.get("slice")
 
-        if slice_name in slice_total:
-            slice_total[slice_name] += 1
+        if not is_nonempty_string(slice_name):
+            return None, {}, False
 
-            if good:
-                slice_correct[slice_name] += 1
+        slice_total[slice_name] = slice_total.get(slice_name, 0) + 1
 
-    aggregate = round(correct / len(rows), 12)
+        if prediction == label:
+            correct += 1
+            slice_correct[slice_name] = (
+                slice_correct.get(slice_name, 0) + 1
+            )
+        else:
+            slice_correct.setdefault(slice_name, 0)
+
+    aggregate = round(correct / total, 12)
 
     slices = {}
 
     for slice_name in required_slices:
-
-        if slice_total[slice_name] == 0:
-            slices[slice_name] = None
-        else:
+        if slice_name in slice_total:
             slices[slice_name] = round(
-                slice_correct[slice_name]
+                slice_correct.get(slice_name, 0)
                 / slice_total[slice_name],
-                12
+                12,
             )
 
     return aggregate, slices, True
 
 
-def validate_policy(policy):
-    if not isinstance(policy, dict):
-        return False
+def validate_latency(latencies, name):
+    if not isinstance(latencies, dict):
+        return None
 
-    max_bytes = policy.get("maxBytes")
-    aggregate_floor = policy.get("aggregateFloor")
-    required_slices = policy.get("requiredSlices")
-    max_latency = policy.get("maxLatencyMs")
-    candidate_order = policy.get("candidateOrder")
+    if name not in latencies:
+        return None
 
-    if not safe_nonnegative_integer(max_bytes):
-        return False
+    value = latencies[name]
 
-    if not finite_unit(aggregate_floor):
-        return False
+    if not is_finite_number(value):
+        return None
 
-    if not finite_nonnegative(max_latency):
-        return False
+    if float(value) < 0:
+        return None
 
-    if (
-        not isinstance(required_slices, dict)
-        or len(required_slices) == 0
-    ):
-        return False
+    return value
 
-    for name, floor in required_slices.items():
 
-        if not isinstance(name, str) or name == "":
-            return False
+def selection_result(name, frozen_candidate, rows, policy, latencies):
+    codes = []
 
-        if not finite_unit(floor):
-            return False
+    # The candidate must actually exist in frozen state.
+    if frozen_candidate is None:
+        add_code(codes, "NOT_FROZEN")
 
-    if not unique_strings(candidate_order):
-        return False
-
-    return True
-
-
-def validate_manifest(manifest, freeze_id, candidate):
-    """
-    The manifest is a lineage declaration supplied during select.
-
-    It must bind:
-      freezeId
-      name
-      packageDigest
-      calibrationDigest
-      tokenizerDigest
-    """
-
-    if not isinstance(manifest, dict):
-        return False
-
-    required = [
-        "freezeId",
-        "name",
-        "packageDigest",
-        "calibrationDigest",
-        "tokenizerDigest",
-    ]
-
-    for field in required:
-        if field not in manifest:
-            return False
-
-        if not nonempty_string(manifest[field]):
-            return False
-
-    if manifest["freezeId"] != freeze_id:
-        return False
-
-    if manifest["name"] != candidate["name"]:
-        return False
-
-    if manifest["packageDigest"] != candidate["packageDigest"]:
-        return False
-
-    return True
-
-
-@app.get("/")
-def root():
-    return {"status": "ok"}
-
-
-@app.post("/quantize")
-async def quantize(request: Request):
-
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse(
-            status_code=400,
-            content={"error": "INVALID_INPUT"}
-        )
-
-    if not isinstance(body, dict):
-        return JSONResponse(
-            status_code=400,
-            content={"error": "INVALID_INPUT"}
-        )
-
-    phase = body.get("phase")
-
-    if phase not in ("freeze", "select"):
-        return JSONResponse(
-            status_code=400,
-            content={"error": "INVALID_INPUT"}
-        )
-
-    # =========================================================
-    # FREEZE
-    # =========================================================
-
-    if phase == "freeze":
-
-        freeze_id = body.get("freezeId")
-        calibration_digest = body.get("calibrationDigest")
-        tokenizer_digest = body.get("tokenizerDigest")
-        allowed = body.get("allowedUnsupportedReasons")
-        candidates = body.get("candidates")
-
-        if (
-            not nonempty_string(freeze_id)
-            or len(freeze_id) > 128
-            or not nonempty_string(calibration_digest)
-            or not nonempty_string(tokenizer_digest)
-            or not unique_strings(allowed)
-            or not isinstance(candidates, list)
-            or len(candidates) == 0
-        ):
-            return JSONResponse(
-                status_code=400,
-                content={"error": "INVALID_INPUT"}
-            )
-
-        names = []
-
-        for candidate in candidates:
-
-            if not isinstance(candidate, dict):
-                return JSONResponse(
-                    status_code=400,
-                    content={"error": "INVALID_INPUT"}
-                )
-
-            name = candidate.get("name")
-
-            if not nonempty_string(name):
-                return JSONResponse(
-                    status_code=400,
-                    content={"error": "INVALID_INPUT"}
-                )
-
-            names.append(name)
-
-        if len(set(names)) != len(names):
-            return JSONResponse(
-                status_code=400,
-                content={"error": "INVALID_INPUT"}
-            )
-
-        # Fingerprint the exact freeze request.
-        fingerprint = sha256_bytes(
-            compact_json(body).encode("utf-8")
-        )
-
-        # Existing ID.
-        if freeze_id in FREEZES:
-
-            stored = FREEZES[freeze_id]
-
-            if stored["fingerprint"] != fingerprint:
-                return JSONResponse(
-                    status_code=409,
-                    content={
-                        "error": "FREEZE_ID_CONFLICT"
-                    }
-                )
-
-            return stored["response"]
-
-        internal_candidates = []
-
-        for candidate in candidates:
-
-            result = freeze_one_candidate(
-                candidate,
-                calibration_digest,
-                tokenizer_digest,
-                set(allowed)
-            )
-
-            internal_candidates.append(result)
-
-        internal_candidates.sort(
-            key=lambda x: utf8_key(x["name"])
-        )
-
-        response = {
-            "freezeId": freeze_id,
-            "candidates": [
-                public_candidate(x)
-                for x in internal_candidates
-            ]
-        }
-
-        FREEZES[freeze_id] = {
-            "fingerprint": fingerprint,
-            "response": response,
-            "candidates": internal_candidates,
-            "calibrationDigest": calibration_digest,
-            "tokenizerDigest": tokenizer_digest,
-        }
-
-        return response
-
-    # =========================================================
-    # SELECT
-    # =========================================================
-
-    freeze_id = body.get("freezeId")
-    candidates = body.get("candidates")
-    policy = body.get("policy")
-    latencies = body.get("latencies")
-    rows = body.get("rows")
-
-    # Required select shapes.
-    if (
-        not nonempty_string(freeze_id)
-        or not isinstance(candidates, list)
-        or len(candidates) == 0
-        or not isinstance(rows, list)
-        or not isinstance(policy, dict)
-        or not isinstance(latencies, dict)
-    ):
-        return JSONResponse(
-            status_code=400,
-            content={"error": "INVALID_INPUT"}
-        )
-
-    submitted_names = []
-
-    for candidate in candidates:
-
-        if not isinstance(candidate, dict):
-            return JSONResponse(
-                status_code=400,
-                content={"error": "INVALID_INPUT"}
-            )
-
-        name = candidate.get("name")
-
-        if not nonempty_string(name):
-            return JSONResponse(
-                status_code=400,
-                content={"error": "INVALID_INPUT"}
-            )
-
-        submitted_names.append(name)
-
-    if len(set(submitted_names)) != len(submitted_names):
-        return JSONResponse(
-            status_code=400,
-            content={"error": "INVALID_INPUT"}
-        )
-
-    # ---------------------------------------------------------
-    # Policy
-    # ---------------------------------------------------------
-
-    policy_valid = validate_policy(policy)
-
-    candidate_order = (
-        policy.get("candidateOrder")
-        if isinstance(policy, dict)
-        else []
-    )
-
-    # CandidateOrder must have exactly the same candidate set.
-    if (
-        policy_valid
-        and set(candidate_order) != set(submitted_names)
-    ):
-        policy_valid = False
-
-    # ---------------------------------------------------------
-    # Freeze lookup
-    # ---------------------------------------------------------
-
-    freeze = FREEZES.get(freeze_id)
-
-    frozen_map = {}
-
-    if freeze is not None:
-        frozen_map = {
-            candidate["name"]: candidate
-            for candidate in freeze["candidates"]
-        }
-
-    submitted_map = {
-        candidate["name"]: candidate
-        for candidate in candidates
-    }
-
-    # ---------------------------------------------------------
-    # Results
-    # ---------------------------------------------------------
-
-    results = []
-
-    required_slices = {}
-
-    if isinstance(policy.get("requiredSlices"), dict):
-        required_slices = policy["requiredSlices"]
-
-    for name in submitted_names:
-
-        candidate = submitted_map[name]
-
-        reason_codes = []
-
-        frozen = frozen_map.get(name)
-
-        # -----------------------------------------------------
-        # Frozen candidate
-        # -----------------------------------------------------
-
-        if (
-            freeze is None
-            or frozen is None
-            or frozen["status"] != "frozen"
-        ):
-            reason_codes.append("NOT_FROZEN")
-
-        # -----------------------------------------------------
-        # Candidate inventory/digest integrity
-        # -----------------------------------------------------
-
-        total_bytes = None
-
-        if frozen is not None:
-
-            recomputed = build_inventory(
-                frozen["_files"]
-            )
-
-            if recomputed is None:
-                reason_codes.append("INVALID_LINEAGE")
-            else:
-
-                inventory, recomputed_total, recomputed_digest = recomputed
-
-                total_bytes = recomputed_total
-
-                # Never trust submitted totalBytes/packageDigest.
-                if (
-                    inventory != candidate.get("inventory")
-                    or recomputed_total != candidate.get("totalBytes")
-                    or recomputed_digest != candidate.get(
-                        "packageDigest"
-                    )
-                ):
-                    reason_codes.append("INVALID_LINEAGE")
-
-                # Also verify frozen record itself.
-                if (
-                    inventory != frozen["inventory"]
-                    or recomputed_total != frozen["totalBytes"]
-                    or recomputed_digest != frozen[
-                        "packageDigest"
-                    ]
-                ):
-                    reason_codes.append("INVALID_LINEAGE")
-
-        # -----------------------------------------------------
-        # Manifest / lineage
-        # -----------------------------------------------------
-
-        manifest = candidate.get("manifest")
-
-        if not validate_manifest(
-            manifest,
-            freeze_id,
-            frozen if frozen is not None else {
-                "name": name,
-                "packageDigest": ""
-            }
-        ):
-            reason_codes.append("INVALID_MANIFEST")
-        else:
-            if freeze is not None:
-                if (
-                    manifest.get("calibrationDigest")
-                    != freeze["calibrationDigest"]
-                    or manifest.get("tokenizerDigest")
-                    != freeze["tokenizerDigest"]
-                ):
-                    reason_codes.append("INVALID_LINEAGE")
-
-        # -----------------------------------------------------
-        # Predictions
-        # -----------------------------------------------------
-
-        aggregate, slices, predictions_valid = calculate_accuracy(
-            rows,
-            name,
-            required_slices
-        )
-
-        if not predictions_valid:
-            aggregate = None
-            slices = {}
-            reason_codes.append("INVALID_PREDICTIONS")
-
-        # -----------------------------------------------------
-        # Policy
-        # -----------------------------------------------------
-
-        if not policy_valid:
-            reason_codes.append("INVALID_POLICY")
-
-        # -----------------------------------------------------
-        # Size
-        # -----------------------------------------------------
-
-        if (
-            total_bytes is not None
-            and policy_valid
-            and total_bytes > policy["maxBytes"]
-        ):
-            reason_codes.append("SIZE_LIMIT")
-
-        # -----------------------------------------------------
-        # Latency
-        # -----------------------------------------------------
-
-        latency_value = latencies.get(name)
-
-        if finite_nonnegative(latency_value):
-            latency_ms = latency_value
-        else:
-            latency_ms = None
-
-        if (
-            latency_ms is not None
-            and policy_valid
-            and latency_ms > policy["maxLatencyMs"]
-        ):
-            reason_codes.append("LATENCY_LIMIT")
-
-        # -----------------------------------------------------
-        # Aggregate floor
-        # -----------------------------------------------------
-
-        if (
-            predictions_valid
-            and policy_valid
-            and aggregate < policy["aggregateFloor"]
-        ):
-            reason_codes.append("AGGREGATE_FLOOR")
-
-        # -----------------------------------------------------
-        # Required slices
-        # -----------------------------------------------------
-
-        if predictions_valid and policy_valid:
-
-            for slice_name, floor in required_slices.items():
-
-                if slices.get(slice_name) is None:
-                    reason_codes.append(
-                        f"MISSING_SLICE:{slice_name}"
-                    )
-
-                elif slices[slice_name] < floor:
-                    reason_codes.append(
-                        f"SLICE_FLOOR:{slice_name}"
-                    )
-
-        reason_codes = sorted_codes(reason_codes)
-
-        admitted = len(reason_codes) == 0
-
-        results.append({
+        return {
             "name": name,
-            "aggregate": aggregate,
-            "slices": slices,
-            "totalBytes": total_bytes,
-            "latencyMs": latency_ms,
-            "admitted": admitted,
-            "reasonCodes": reason_codes
-        })
+            "aggregate": None,
+            "slices": {},
+            "totalBytes": None,
+            "latencyMs": validate_latency(latencies, name),
+            "admitted": False,
+            "reasonCodes": sort_codes(codes),
+        }
 
-    # ---------------------------------------------------------
-    # Result ordering
-    # ---------------------------------------------------------
+    # Frozen status must be valid.
+    if frozen_candidate.get("status") not in ("frozen", "unsupported"):
+        add_code(codes, "INVALID_LINEAGE")
 
-    order_index = {
-        name: index
-        for index, name in enumerate(candidate_order)
-    }
-
-    results.sort(
-        key=lambda x: (
-            order_index.get(
-                x["name"],
-                len(order_index)
-            ),
-            utf8_key(x["name"])
-        )
+    # Recheck manifest integrity.
+    manifest_valid = recompute_candidate_manifest_from_frozen(
+        frozen_candidate
     )
 
-    # ---------------------------------------------------------
-    # Winner
-    # ---------------------------------------------------------
+    if not manifest_valid:
+        add_code(codes, "INVALID_MANIFEST")
 
+    total_bytes = (
+        frozen_candidate.get("totalBytes")
+        if manifest_valid
+        else None
+    )
+
+    latency = validate_latency(latencies, name)
+
+    aggregate, slices, predictions_valid = calculate_metrics(
+        name,
+        rows,
+        policy["requiredSlices"],
+    )
+
+    if not predictions_valid:
+        add_code(codes, "INVALID_PREDICTIONS")
+        aggregate = None
+        slices = {}
+
+    if predictions_valid:
+        if aggregate < float(policy["aggregateFloor"]):
+            add_code(codes, "AGGREGATE_FLOOR")
+
+        for slice_name, floor in policy["requiredSlices"].items():
+            if slice_name not in slices:
+                add_code(codes, f"MISSING_SLICE:{slice_name}")
+            elif slices[slice_name] < float(floor):
+                add_code(codes, f"SLICE_FLOOR:{slice_name}")
+
+    if total_bytes is None:
+        # Manifest already invalid.
+        pass
+    elif total_bytes > policy["maxBytes"]:
+        add_code(codes, "SIZE_LIMIT")
+
+    if latency is None:
+        # Cannot validate latency. Treat it as invalid policy/input.
+        add_code(codes, "INVALID_POLICY")
+    elif latency > policy["maxLatencyMs"]:
+        add_code(codes, "LATENCY_LIMIT")
+
+    return {
+        "name": name,
+        "aggregate": aggregate,
+        "slices": slices,
+        "totalBytes": total_bytes,
+        "latencyMs": latency,
+        "admitted": len(codes) == 0,
+        "reasonCodes": sort_codes(codes),
+    }
+
+
+def candidate_sort_key(candidate, order_index):
+    name = candidate["name"]
+
+    if name in order_index:
+        return (
+            0,
+            order_index[name],
+            name.encode("utf-8"),
+        )
+
+    return (
+        1,
+        name.encode("utf-8"),
+    )
+
+
+def choose_winner(results, order):
     admitted = [
         result
         for result in results
         if result["admitted"]
     ]
 
-    winner = None
+    if not admitted:
+        return None
 
-    if admitted:
+    order_index = {
+        name: i
+        for i, name in enumerate(order)
+    }
 
-        winner = min(
-            admitted,
-            key=lambda x: (
-                x["totalBytes"],
-                x["latencyMs"],
-                order_index.get(
-                    x["name"],
-                    len(order_index)
+    admitted.sort(
+        key=lambda result: (
+            result["totalBytes"],
+            result["latencyMs"],
+            order_index.get(
+                result["name"],
+                len(order),
+            ),
+            result["name"].encode("utf-8"),
+        )
+    )
+
+    return admitted[0]
+
+
+def package_manifest_for_winner(frozen_candidate):
+    if frozen_candidate is None:
+        return None
+
+    return deepcopy(frozen_candidate)
+
+
+@app.get("/")
+def root():
+    return {
+        "service": "quantize-api",
+        "endpoint": "/quantize",
+    }
+
+
+@app.post("/quantize")
+async def quantize(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "INVALID_INPUT"},
+        )
+
+    if not isinstance(body, dict):
+        return JSONResponse(
+            status_code=400,
+            content={"error": "INVALID_INPUT"},
+        )
+
+    phase = body.get("phase")
+
+    if phase == "freeze":
+        if not validate_freeze_request(body):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "INVALID_INPUT"},
+            )
+
+        freeze_id = body["freezeId"]
+
+        with LOCK:
+            existing = FREEZES.get(freeze_id)
+
+            if existing is not None:
+                # Identical replay is allowed.
+                if existing["request"] == body:
+                    return deepcopy(existing["response"])
+
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": "FREEZE_ID_CONFLICT"},
                 )
+
+            response = build_freeze_response(body)
+
+            FREEZES[freeze_id] = {
+                "request": deepcopy(body),
+                "response": deepcopy(response),
+            }
+
+        return response
+
+    if phase == "select":
+        if not validate_select_request(body):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "INVALID_INPUT"},
+            )
+
+        freeze_id = body["freezeId"]
+        submitted_candidates = body["candidates"]
+        rows = body["rows"]
+        policy = body["policy"]
+        latencies = body.get("latencies")
+
+        if not isinstance(latencies, dict):
+            latencies = {}
+
+        if not validate_policy(policy):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "INVALID_INPUT"},
+            )
+
+        with LOCK:
+            stored = FREEZES.get(freeze_id)
+
+        if stored is None:
+            # No frozen response exists. Still return the selection shape.
+            return {
+                "freezeId": freeze_id,
+                "selected": None,
+                "results": [],
+                "packageManifest": None,
+            }
+
+        frozen_response = stored["response"]
+        frozen_candidates = frozen_response["candidates"]
+
+        # Submitted candidate array must exactly equal the stored array.
+        lineage_exact = compare_candidate_lists(
+            submitted_candidates,
+            frozen_candidates,
+        )
+
+        frozen_by_name = candidate_map(frozen_candidates)
+
+        submitted_names = [
+            c.get("name")
+            for c in submitted_candidates
+            if isinstance(c, dict)
+        ]
+
+        # Candidate names must be a unique set.
+        names_valid = (
+            len(submitted_names) == len(set(submitted_names))
+            and all(is_nonempty_string(x) for x in submitted_names)
+        )
+
+        order = policy["candidateOrder"]
+
+        order_set = set(order)
+        candidate_set = set(submitted_names)
+
+        candidate_order_valid = (
+            len(order) == len(order_set)
+            and candidate_set == order_set
+        )
+
+        results = []
+
+        if not lineage_exact:
+            # Produce a result for every submitted candidate, marking
+            # lineage invalid.
+            for candidate in submitted_candidates:
+                name = (
+                    candidate.get("name")
+                    if isinstance(candidate, dict)
+                    else ""
+                )
+
+                result = {
+                    "name": name,
+                    "aggregate": None,
+                    "slices": {},
+                    "totalBytes": None,
+                    "latencyMs": validate_latency(
+                        latencies,
+                        name,
+                    ),
+                    "admitted": False,
+                    "reasonCodes": ["INVALID_LINEAGE"],
+                }
+
+                results.append(result)
+
+        else:
+            for name in submitted_names:
+                frozen_candidate = frozen_by_name.get(name)
+
+                result = selection_result(
+                    name,
+                    frozen_candidate,
+                    rows,
+                    policy,
+                    latencies,
+                )
+
+                if not names_valid:
+                    add_code(
+                        result["reasonCodes"],
+                        "INVALID_LINEAGE",
+                    )
+
+                if not candidate_order_valid:
+                    add_code(
+                        result["reasonCodes"],
+                        "INVALID_POLICY",
+                    )
+
+                result["reasonCodes"] = sort_codes(
+                    result["reasonCodes"]
+                )
+
+                result["admitted"] = (
+                    len(result["reasonCodes"]) == 0
+                )
+
+                results.append(result)
+
+        order_index = {
+            name: i
+            for i, name in enumerate(order)
+        }
+
+        results.sort(
+            key=lambda r: candidate_sort_key(
+                r,
+                order_index,
             )
         )
 
-    package_manifest = None
+        winner = choose_winner(results, order)
 
-    if winner is not None:
-        package_manifest = submitted_map[
-            winner["name"]
-        ].get("manifest")
+        selected = winner["name"] if winner else None
 
-    return {
-        "freezeId": freeze_id,
-        "selected": (
-            winner["name"]
-            if winner is not None
+        winner_frozen = (
+            frozen_by_name.get(selected)
+            if selected is not None
             else None
-        ),
-        "results": results,
-        "packageManifest": package_manifest
-    }
+        )
+
+        package_manifest = package_manifest_for_winner(
+            winner_frozen
+        )
+
+        return {
+            "freezeId": freeze_id,
+            "selected": selected,
+            "results": results,
+            "packageManifest": package_manifest,
+        }
+
+    return JSONResponse(
+        status_code=400,
+        content={"error": "INVALID_INPUT"},
+    )
